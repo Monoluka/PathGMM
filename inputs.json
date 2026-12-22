@@ -1,0 +1,6 @@
+{
+  "data/graph_support2.npz": "c2ed7eeed1377129ef2de677cc37a683d57ce8825eaf24fba07de4ea9238533c",
+  "data/handwritten.mat": "8a9ad81f11c05fd7f07f1369bcbbaefc3d391bad10d3aa32366bd47d608eb05d",
+  "data/raw_unaligned.npz": "aed32ed6bbac68eb105cfb075b9d9c585dc329cdd55c548914d04bf37ba7c776",
+  "checkpoints/UCI6.h5": "612c963fe8b5304e79755e4f59312395d7ac9636db6ea2438e6bbae26e2ba02b"
+}

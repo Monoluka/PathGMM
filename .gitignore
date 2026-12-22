@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Datasets
+data/
+*.mat
+*.npz
+
+# Model checkpoints
+checkpoints/
+*.pt
+*.pth
+*.h5
+*.ckpt
+
+# Experiment outputs
+runs/
+paired/
+smoke/
+results/
+*.log
+
+# IDE
+.idea/
+.vscode/
+
+# System
+.DS_Store
