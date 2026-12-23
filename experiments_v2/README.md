@@ -81,6 +81,8 @@ python experiments_v2/run_all.py --datasets Cal2 ORL3 --experiments E0 E2 --seed
 
 ## 离线评估
 
+论文对照说明：DCL-MVC 第 3.4 节式 (14) 给出单视图到融合表示的对比目标。原文式 (15) 用 MMD 确定视图损失权重，式 (16) 加权求和。本实验按预定消融方案对视图损失取等权平均，融合表示仍由模型可学习的视图权重计算。论文及本地参考文件放在 reference/ 或 references/，均不提交到 Git。
+
 ~~~bash
 python experiments_v2/summarize.py --out results
 ~~~
