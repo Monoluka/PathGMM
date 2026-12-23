@@ -10,12 +10,12 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 from threadpoolctl import threadpool_limits
-from check_data import ROOT, SPECS, load, files
+from check_data import ROOT, DEFAULT_OUT, SPECS, load, files
 from components import ARMS, Prior, projections, instance_loss, neighbors, bank
+from components import AttentionFusion, mean_contrast
 from objective import contrast_loss, Latent
 from settings import Settings
 from path_gmm import analytic_logp
-import graph
 
 
 def parser():
@@ -23,14 +23,12 @@ def parser():
     p.add_argument("--dataset", choices=SPECS, required=True)
     p.add_argument("--experiment", choices=ARMS, required=True)
     p.add_argument("--gpu", default="0", help="GPU index or cpu")
-    p.add_argument("--out", type=str, default="results")
+    p.add_argument("--out", type=str, default=DEFAULT_OUT)
     for key, value in dict(
         seed=0,
         epochs=300,
         delay=50,
         delay_ins=50,
-        raw_start=101,
-        neighbor_start=201,
         projection_dim=128,
         temperature_ins=0.5,
         weight_ins=0.1,
@@ -49,6 +47,15 @@ def parser():
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def model_sha(model, prior):
+    h = hashlib.sha256()
+    for module in (model, prior):
+        for name, tensor in module.state_dict().items():
+            h.update(name.encode())
+            h.update(tensor.detach().cpu().numpy().tobytes())
+    return h.hexdigest()
 
 
 def write(path, data):
@@ -72,33 +79,36 @@ def encode(model, views):
 
 
 @torch.no_grad()
-def readout(model, prior, views, eps, c, cache, step, path):
+def readout(model, prior, views, eps, path, fusion=None):
     model.eval()
-    if cache is not None:
-        lp, mu, lv, r, stats = graph.infer(
-            model, prior, views, c.seed, cache, step, c.raw_start, c.neighbor_start
-        )
-    else:
+    if fusion is None:
         mu, lv = encode(model, views)
-        lp, r, stats = analytic_logp(prior, mu, lv), None, {}
+        importance = model.view_logits.softmax(0)
+    else:
+        fusion.eval()
+        parts = []
+        for i in range(0, len(views[0]), 2048):
+            parts.append(fusion(model, [v[i:i+2048] for v in views])[1:4])
+        weights, mu, lv = (torch.cat(t) for t in zip(*parts))
+        importance = weights.mean(0)
+    lp = analytic_logp(prior, mu, lv)
     p = lp.exp()
     native = prior.log_joint(mu + eps * (0.5 * lv).exp()).argmax(1)
     arrays = dict(
         native=native.cpu().numpy(), P=p.argmax(1).cpu().numpy(), mu=mu.cpu().numpy()
     )
-    if r is not None:
-        arrays["R"] = r.argmax(1).cpu().numpy()
     np.savez(path, **arrays)
-    stats.update(
+    stats = dict(
         confidence=p.max(1).values.mean().item(),
         entropy=-(p * lp).sum(1).mean().item(),
         mixture=prior.log_path_probabilities.exp().tolist(),
-        views=model.view_logits.softmax(0).tolist(),
+        views=importance.tolist(),
+        native_clusters=int(torch.bincount(native, minlength=len(prior.path_logits)).gt(0).sum()),
     )
-    return p, r, stats
+    return p, stats
 
 
-def train(c, folder, device, views, model, k, cache, stop=None):
+def train(c, folder, device, views, model, k, stop=None):
     arm = ARMS[c.experiment]
     seed = c.seed
     prior = Prior(k).to(device)
@@ -120,12 +130,17 @@ def train(c, folder, device, views, model, k, cache, stop=None):
         dict(params=net, lr=1e-4),
         dict(params=list(prior.parameters()), lr=0.002),
     ]
-    if "C" in arm:
+    fusion = None
+    if "F" in arm:
+        fusion = AttentionFusion(model, c.projection_dim, seed).to(device)
+        heads = fusion
+    elif arm in ("C", "BC"):
         heads = projections(model, c.projection_dim, seed).to(device)
         for i, enc in enumerate(model.encoders):
             enc[-1].register_forward_pre_hook(
                 lambda m, args, i=i: hidden.update({i: args[0]})
             )
+    if heads is not None:
         groups.append(dict(params=list(heads.parameters()), lr=1e-4))
     opt = torch.optim.Adam(groups, eps=1e-4)
     ids = neighbors(views, c.topk) if "B" in arm else None
@@ -173,26 +188,29 @@ def train(c, folder, device, views, model, k, cache, stop=None):
             write(
                 folder / "initial.json",
                 dict(
-                    model=graph.old.e.model_sha(model, prior),
+                    model=model_sha(model, prior),
                     eval_noise=hashlib.sha256(eps.cpu().numpy()).hexdigest(),
                 ),
             )
-    p, r, stats = readout(
-        model, prior, views, eps, c, cache, start + 1, folder / f"p{start:03}.npz"
-    )
+    p, _ = readout(model, prior, views, eps, folder / f"p{start:03}.npz", fusion)
     for epoch in range(start + 1, (stop or c.epochs) + 1):
         begin = time.perf_counter()
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         ctx = bank(cfg, prior, p, ids) if ids is not None and epoch > c.delay else None
         model.train()
+        if fusion is not None:
+            fusion.train()
         order = torch.randperm(len(p), device=device)
         noise = hashlib.sha256()
         sums = []
         for batch in order.split(200):
             opt.zero_grad(set_to_none=True)
             x = [v[batch] for v in views]
-            _, _, weights, mu, lv = model.encode(x)
+            if fusion is not None:
+                features, weights, mu, lv, fused = fusion(model, x)
+            else:
+                means, _, weights, mu, lv = model.encode(x)
             epsilon = torch.randn_like(mu)
             z = mu + epsilon * (0.5 * lv).exp()
             noise.update(epsilon.cpu().numpy())
@@ -200,23 +218,23 @@ def train(c, folder, device, views, model, k, cache, stop=None):
                 F.mse_loss(dec(z), v, reduction="none").sum(1).mean()
                 for dec, v in zip(model.decoders, x)
             )
-            gamma = r[batch] if r is not None else prior.responsibilities(z)
+            gamma = prior.responsibilities(z)
             reg = prior.vae_regularizer(mu, lv, gamma)
-            fit = b = ins = reg.new_zeros(())
-            if r is not None and epoch >= c.raw_start:
-                fit, _ = graph.old.posterior_kl(prior, mu, lv, gamma)
+            b = ins = reg.new_zeros(())
             if ctx is not None:
                 b = contrast_loss(cfg, prior, Latent(mu, lv, z), ctx, batch, *streams)[
                     0
                 ]
-            if heads is not None and epoch > c.delay_ins:
-                ins = instance_loss(
-                    heads,
-                    [hidden[i] for i in range(len(x))],
-                    weights,
-                    c.temperature_ins,
-                )
-            terms = [rec, 0.1 * reg, 0.5 * fit, c.weight * b, c.weight_ins * ins]
+            if "C" in arm and epoch > c.delay_ins:
+                if fusion is not None:
+                    ins = fusion.contrast(features, fused, c.temperature_ins)
+                elif "M" in arm:
+                    ins = mean_contrast(means, mu, c.temperature_ins)
+                else:
+                    ins = instance_loss(
+                        heads, [hidden[i] for i in range(len(x))], weights, c.temperature_ins
+                    )
+            terms = [rec, 0.1 * reg, c.weight * b, c.weight_ins * ins]
             loss = sum(terms)
             if not torch.isfinite(loss):
                 raise FloatingPointError(epoch)
@@ -226,14 +244,12 @@ def train(c, folder, device, views, model, k, cache, stop=None):
                     group["params"], 100.0, error_if_nonfinite=True
                 )
             opt.step()
-            sums.append(torch.stack([reg, fit, b, ins, *terms, loss]).detach())
+            sums.append(torch.stack([reg, b, ins, *terms, loss]).detach())
         if epoch <= 100 and epoch % 10 == 0:
             for group in opt.param_groups:
                 group["lr"] *= 0.9
-        p, r, next_stats = readout(
-            model, prior, views, eps, c, cache, epoch + 1, folder / f"p{epoch:03}.npz"
-        )
-        names = "vade fit contrast instance rec w_vade w_fit w_contrast w_instance total".split()
+        p, stats = readout(model, prior, views, eps, folder / f"p{epoch:03}.npz", fusion)
+        names = "vade contrast instance rec w_vade w_contrast w_instance total".split()
         log = dict(zip(names, torch.stack(sums).mean(0).tolist()))
         log.update(
             epoch=epoch,
@@ -244,20 +260,7 @@ def train(c, folder, device, views, model, k, cache, stop=None):
             if device.type == "cuda"
             else 0,
         )
-        log.update(
-            {
-                key: val
-                for key, val in stats.items()
-                if key in ("positive_edges", "negative_edges", "raw", "corrected")
-            }
-        )
-        log.update(
-            {
-                key: next_stats[key]
-                for key in ("confidence", "entropy", "views", "mixture")
-            }
-        )
-        stats = next_stats
+        log.update(stats)
         write(folder / f"m{epoch:03}.json", log)
         if epoch % c.save_every == 0 or epoch in (stop, c.epochs):
             tmp = checkpoint.with_suffix(".tmp")
@@ -287,8 +290,7 @@ def train(c, folder, device, views, model, k, cache, stop=None):
 
 def run(c):
     if not (
-        0 < c.raw_start <= c.neighbor_start
-        and min(c.save_every, c.epochs, c.projection_dim, c.temperature_ins) > 0
+        min(c.save_every, c.epochs, c.projection_dim, c.temperature_ins) > 0
         and min(c.delay, c.delay_ins, c.weight_ins) >= 0
     ):
         raise ValueError("invalid schedule")
@@ -303,12 +305,12 @@ def run(c):
     folder.mkdir(parents=True, exist_ok=True)
     mat, h5 = files(c.dataset)
     config = {k: v for k, v in vars(c).items() if k not in ("gpu", "out")}
-    config.update(data=digest(mat), weights=digest(h5), device=device.type, version=1)
+    config.update(data=digest(mat), weights=digest(h5), device=device.type, version=3)
     config["sources"] = {
         p.name: digest(p)
         for p in (
             ROOT / "experiments_v2" / f
-            for f in ["train.py", "components.py", "graph.py", "check_data.py"]
+            for f in ["train.py", "components.py", "check_data.py"]
         )
     }
     path = folder / "config.json"
@@ -318,12 +320,7 @@ def run(c):
         return
     write(path, config)
     views, model, k = load(c.dataset, device)
-    cache = None
-    if "A" in ARMS[c.experiment]:
-        cache = graph.inputs(
-            views, k, ROOT / "cache" / c.dataset / (config["data"] + "-v1.npz")
-        )
-    train(c, folder, device, views, model, k, cache)
+    train(c, folder, device, views, model, k)
 
 
 if __name__ == "__main__":

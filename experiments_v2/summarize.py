@@ -14,9 +14,20 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from check_data import ROOT, files, SPECS
+from check_data import ROOT, DEFAULT_OUT, files, SPECS
 
 METRICS = ("ACC", "NMI", "ARI", "PUR")
+# Keep the old comparison pairs for archived reports.
+COMPARISONS = {
+    "E7_C1": ("E0", "E4", "E11_F"),
+    "E8_C2": ("E0", "E4", "E7_C1"),
+    "E9_BC1": ("E0", "E2", "E6_BC", "E7_C1", "E12_BF"),
+    "E10_BC2": ("E0", "E2", "E6_BC", "E8_C2", "E9_BC1"),
+    "E12_BF": ("E0", "E2", "E11_F"),
+    "E6_BC": ("E0", "E2", "E4"),
+    "E3": ("E0", "E1", "E2"),
+    "E5": ("E0", "E3"),
+}
 
 
 def score(y, pred, k):
@@ -137,13 +148,7 @@ def main(out):
     export(out / "summary.csv", summary)
     gains = []
     for (name, arm, seed), r in scores.items():
-        for base in (
-            ["E0", "E1", "E2"]
-            if arm == "E3"
-            else ["E0", "E3"]
-            if arm == "E5"
-            else ["E0"]
-        ):
+        for base in COMPARISONS.get(arm, ("E0",)):
             ref = scores.get((name, base, seed))
             if ref and arm != base:
                 gains.append(
@@ -161,6 +166,6 @@ def main(out):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--out", default="results")
+    p.add_argument("--out", default=DEFAULT_OUT)
     with threadpool_limits(limits=2):
         main(ROOT / p.parse_args().out)

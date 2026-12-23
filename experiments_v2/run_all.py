@@ -8,14 +8,17 @@ from queue import Queue, Empty
 import subprocess
 import sys
 import time
-from check_data import ROOT, SPECS, files
+from check_data import ROOT, DEFAULT_OUT, SPECS, files
 from components import ARMS
 
 HERE = ROOT / "experiments_v2"
 
 
-def free(gpu):
+def free(gpu, shared_min_free_mib=0):
     cmd = ["nvidia-smi", "-i", gpu, "--format=csv,noheader,nounits"]
+    if shared_min_free_mib:
+        available = subprocess.check_output(cmd + ["--query-gpu=memory.free"], text=True)
+        return int(available.strip()) >= shared_min_free_mib
     processes = subprocess.check_output(cmd + ["--query-compute-apps=pid"], text=True)
     if processes.strip():
         return False
@@ -35,10 +38,14 @@ def main():
     p.add_argument("--experiments", nargs="+", choices=ARMS, default=list(ARMS))
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--epochs", type=int, default=300)
-    p.add_argument("--out", default="results")
+    p.add_argument("--out", default=DEFAULT_OUT)
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--shared-min-free-mib", type=int, default=0,
+                   help="Opt in to shared GPUs with at least this much free memory")
     c = p.parse_args()
+    if c.shared_min_free_mib < 0:
+        p.error("shared memory threshold must be nonnegative")
     if len(set(c.gpus)) != len(c.gpus) or not all(g.isdecimal() for g in c.gpus):
         p.error("use distinct numeric GPU IDs")
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -64,7 +71,7 @@ def main():
         while True:
             if jobs.empty():
                 return
-            if not free(gpu):
+            if not free(gpu, c.shared_min_free_mib):
                 print("waiting GPU", gpu, flush=True)
                 time.sleep(60)
                 continue
@@ -97,10 +104,6 @@ def main():
                     "1",
                     "--delay-ins",
                     "1",
-                    "--raw-start",
-                    "2",
-                    "--neighbor-start",
-                    "3",
                 ]
             print("GPU", gpu, name, seed, arm, flush=True)
             with (folder / "train.log").open("a") as log:

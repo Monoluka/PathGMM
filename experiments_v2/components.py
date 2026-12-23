@@ -7,7 +7,76 @@ from path_gmm import PathGMM
 from gmm_patches.path_direct_init import direct_kmeans_2xm
 from pairs import EpochContext, component_scales
 
-ARMS = dict(E0="", E1="A", E2="B", E3="AB", E4="C", E5="ABC")
+# Keep the original IDs so paired results remain identifiable.
+ARMS = dict(
+    E0="", E2="B", E4="C", E6_BC="BC",
+    E7_C1="FC", E8_C2="MC", E9_BC1="BFC", E10_BC2="BMC",
+    E11_F="F", E12_BF="BF",
+)
+
+
+def mean_contrast(means, mu, temp):
+    """C2. Gradients reach both the individual and the fused posterior means."""
+    r = F.normalize(torch.stack(means), dim=-1)
+    logits = r @ F.normalize(mu, dim=-1).T / temp
+    target = torch.arange(len(mu), device=mu.device).repeat(len(means))
+    return F.cross_entropy(logits.flatten(0, 1), target)
+
+
+class AttentionFusion(nn.Module):
+    """C1. Embed pretrained posterior coordinates in a shared feature space."""
+
+    def __init__(self, model, dim, seed):
+        super().__init__()
+        if dim <= 20:
+            raise ValueError("Attention fusion requires --projection-dim > 20")
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed + 8117)
+            self.extra = nn.ModuleList(
+                nn.Linear(enc[-1].in_features, dim - 20) for enc in model.encoders
+            )
+            self.query = nn.Linear(dim, dim, bias=False)
+            self.key = nn.Linear(dim, dim, bias=False)
+            self.shared = nn.Linear(dim, 20)
+            self.project = nn.ModuleList(
+                nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, dim))
+                for _ in model.encoders
+            )
+            # Uniform attention offset and zero residual preserve the AE at step 0.
+            nn.init.zeros_(self.query.weight)
+            nn.init.zeros_(self.shared.weight)
+            nn.init.zeros_(self.shared.bias)
+
+    def forward(self, model, x):
+        h = [enc[:-1](v) for enc, v in zip(model.encoders, x)]
+        params = [enc[-1](a).chunk(2, 1) for enc, a in zip(model.encoders, h)]
+        features = [
+            torch.cat((m, l.exp(), layer(a)), 1)
+            for (m, l), layer, a in zip(params, self.extra, h)
+        ]
+        stack = torch.stack(features, dim=1)
+        t = F.layer_norm(stack, (stack.size(-1),))
+        scores = self.query(t) @ self.key(t).transpose(1, 2)
+        weights = (scores / t.size(-1)**0.5 + model.view_logits).softmax(-1).mean(1)
+        fused = sum(w[:, None] * a for w, a in zip(weights.unbind(1), features))
+        dm, dl = self.shared(fused).chunk(2, 1)
+        mu = fused[:, :10] + dm
+        lv = fused[:, 10:20].log() + dl
+        return features, weights, mu, lv, fused
+
+    def contrast(self, features, fused, temp):
+        r = F.normalize(torch.stack([p(a) for p, a in zip(self.project, features)]), dim=-1)
+        target = F.normalize(fused, dim=-1)
+        sim = r @ target.T
+        labels = torch.arange(len(fused), device=fused.device).repeat(len(features))
+        losses = F.cross_entropy(
+            sim.flatten(0, 1) / temp, labels, reduction="none"
+        ).view(len(features), -1).mean(1)
+        # Biased squared MMD with unit-bandwidth RBF on unit vectors.
+        rr = (r @ r.transpose(1, 2) - 1).exp().mean((1, 2))
+        hh = (target @ target.T - 1).exp().mean()
+        rh = (sim - 1).exp().mean((1, 2))
+        return ((-(rr + hh - 2 * rh)).softmax(0) * losses).sum()
 
 
 class Prior(PathGMM):

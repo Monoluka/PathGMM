@@ -9,6 +9,7 @@ from scipy.io import loadmat
 from sklearn.preprocessing import MinMaxScaler
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUT = "results/c_variants"
 for sub in ("", "HCL-VADE", "gmm", "gmm/src"):
     sys.path.insert(1, str(ROOT / sub))
 from vade_hcl_mvc.models import MultiViewVaDE
