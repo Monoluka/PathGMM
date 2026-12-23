@@ -5,6 +5,8 @@ __pycache__/
 .venv/
 
 # Datasets
+cache/
+*.baiduyun.p.downloading
 data/
 *.mat
 *.npz

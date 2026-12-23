@@ -1,0 +1,4 @@
+-r ../requirements.txt
+networkx>=3.2
+matplotlib>=3.8
+filelock>=3.13

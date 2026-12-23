@@ -1,0 +1,115 @@
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+from sklearn.cluster import KMeans
+from path_gmm import PathGMM
+from gmm_patches.path_direct_init import direct_kmeans_2xm
+from pairs import EpochContext, component_scales
+
+ARMS = dict(E0="", E1="A", E2="B", E3="AB", E4="C", E5="ABC")
+
+
+class Prior(PathGMM):
+    """Only valid components have logits. Last second-layer transform can be unpaired."""
+
+    def __init__(self, k):
+        super().__init__(10, 2, (k + 1) // 2)
+        self.k = k
+        self.path_logits = nn.Parameter(torch.zeros(k, dtype=torch.double))
+
+    def path_parameters(self):
+        return tuple(t[: self.k] for t in super().path_parameters())
+
+    @torch.no_grad()
+    def initialize(self, z, seed):
+        if self.k % 2 == 0:
+            state, _ = direct_kmeans_2xm(z, seed, self.k)
+            for key in (
+                "first_biases",
+                "second_biases",
+                "second_transforms",
+                "first_transforms",
+            ):
+                getattr(self, key).copy_(torch.from_numpy(state[key]))
+            return
+        # Minimum weight maximum-cardinality matching leaves one singleton.
+        import networkx as nx
+
+        c = (
+            KMeans(self.k, n_init=20, random_state=seed)
+            .fit(z.astype(float))
+            .cluster_centers_
+        )
+        d = np.linalg.norm(c[:, None] - c[None], axis=-1)
+        i, j = np.triu_indices(self.k, 1)
+        if d[i, j].min() < 1e-10:
+            raise ValueError("coincident KMeans centers")
+        graph = nx.Graph()
+        graph.add_weighted_edges_from(
+            zip(i, j, np.log(d[i, j] / np.median(d[i, j])) ** 2)
+        )
+        pairs = sorted(sorted(p) for p in nx.min_weight_matching(graph))
+        (single,) = set(range(self.k)) - set(np.ravel(pairs))
+        ref = np.median([d[a, b] for a, b in pairs])
+        self.first_biases[1, 0] = float(ref)
+        self.second_biases[-1].copy_(torch.from_numpy(c[single]))
+        eye = np.eye(10)
+        for t, (a, b) in enumerate(pairs):
+            u = eye[0] - (c[b] - c[a]) / d[a, b]
+            rot = eye.copy()
+            if np.linalg.norm(u) > 1e-10:
+                rot -= 2 * np.outer(u, u) / (u @ u)
+            rot[:, 0] *= d[a, b] / ref
+            self.second_transforms[t].copy_(torch.from_numpy(rot))
+            self.second_biases[t].copy_(torch.from_numpy(c[a]))
+        centers = self.path_parameters()[0].cpu().numpy()
+        if np.linalg.norm(centers[:, None] - c[None], axis=-1).min(0).max() > 1e-7:
+            raise ArithmeticError("initial center mismatch")
+
+
+def projections(model, dim, seed):
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed + 8117)
+        return nn.ModuleList(
+            nn.Sequential(
+                nn.Linear(enc[-1].in_features, dim), nn.ReLU(), nn.Linear(dim, dim)
+            )
+            for enc in model.encoders
+        )
+
+
+def instance_loss(heads, hidden, weights, temp):
+    r = torch.stack([head(h) for head, h in zip(heads, hidden)])
+    fused = (weights[:, None, None] * r).sum(0)
+    logits = F.normalize(r, dim=-1) @ F.normalize(fused, dim=-1).T / temp
+    return F.cross_entropy(
+        logits.flatten(0, 1), torch.arange(len(fused), device=r.device).repeat(len(r))
+    )
+
+
+@torch.no_grad()
+def neighbors(views, k):
+    indices = []
+    for v in views:
+        x = v.cpu()
+        rows = []
+        for start in range(0, len(x), 512):
+            d = torch.cdist(x[start : start + 512], x)
+            d[:, start:].diagonal().fill_(torch.inf)
+            rows.append(d.argsort(dim=1, stable=True)[:, :k].clone())
+        indices.append(torch.cat(rows))
+    return torch.stack(indices, dim=1).to(views[0].device)
+
+
+@torch.no_grad()
+def bank(cfg, prior, p, ids):
+    counts = torch.zeros_like(p)
+    for v in ids.unbind(1):
+        choice = p[v].mean(1).argmax(1, keepdim=True)
+        counts.scatter_add_(1, choice, torch.ones_like(choice, dtype=p.dtype))
+    support, target = counts.max(1)
+    target[support < ids.size(1) // 2 + 1] = -1
+    return EpochContext(
+        component_scales(cfg, 0, prior, p), [], target, torch.full_like(target, -1)
+    )
